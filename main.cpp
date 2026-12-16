@@ -4,10 +4,11 @@
  * (c) 2025, nand2mario <nand2mario@outlook.com>
  *
  * This source code is licensed under the Apache 2.0 license found in the
- * LICENSE file in the root directory of this source tree. 
+ * LICENSE file in the root directory of this source tree.
  *
  */
 
+#include "ui/overlay.h"
 #include <stdarg.h>
 #include <string.h>
 #include <vector>
@@ -33,6 +34,7 @@ extern "C" {
 #include "overlay.h"
 #include "init.h"
 #include "menu_manager.h"
+#include "fast_rom_loader.h"
 
 // Uncomment this to enable UART console (use with caution. it may interfere with MCU-FPGA communication)
 #define UART_CONSOLE
@@ -100,7 +102,7 @@ FileChooser file_chooser;
 // one page of file names to display
 // char file_names[PAGESIZE][256];
 // int file_dir[PAGESIZE];         // this file is a directory
-// int file_sizes[PAGESIZE];       
+// int file_sizes[PAGESIZE];
 // int file_len;		            // number of files on this page
 
 /////////////////////////////////////////////////////////////////////////////////
@@ -130,7 +132,7 @@ static int menu_loadrom(const char *dir) {
         fpga_program(fname.c_str());
         _overlay_on = 1;                // turn on overlay after core is loaded
         return 0;       // return to main menu
-    } 
+    }
 
     // find core info entry
     core_info *core = NULL;
@@ -168,7 +170,7 @@ static int menu_loadrom(const char *dir) {
                     if (active_core == core->id)
                         break;
                 }
-            } 
+            }
         }
 
         // Attemp to load ROM
@@ -187,6 +189,50 @@ static int menu_loadrom(const char *dir) {
 
 static void menu_options(void) {
     // to be implemented
+    // currently a test of the fast rom loading mode
+    
+    UINT bytes;
+    FRESULT fres = f_open(&fcore, "sd:snes/Chrono Trigger (USA).sfc", FA_READ);
+    if (fres != FR_OK) {
+        overlay_status("Could not open CT\n");
+        delay(1000);
+        return;
+    }
+    init_fastrom();
+
+    do{
+        fres = f_read(&fcore, fbuf, 1024, &bytes);
+        if(fres != FR_OK) {
+            overlay_status("Read failed: %d\n",fres);
+            f_close(&fcore);
+            delay(1000);
+            return;
+        }
+
+        // if (bytes != 1024) {
+        //     overlay_status("Wrong bytes read: %d\n",(int)bytes);
+        //     f_close(&fcore);
+        //     delay(1000);
+        //     return;
+        // }
+
+        int res = fast_rom_send_data_packet(fbuf, bytes);
+        if(res == -1) {
+            overlay_status("Fast send failed\n");
+            break;
+        }
+        else if(res == -2) {
+            overlay_status("Fast send timed out\n");
+            break;
+        }
+    } while (bytes == 1024);
+
+    if(fres >= 0) {
+        overlay_status("Finished fast send\n");
+    }
+
+    f_close(&fcore);
+    delay(1000);
 }
 
 // keep sending HID state to core until OSD is turned on
@@ -195,7 +241,7 @@ static void send_hid_to_core(void) {
     bool first = true;
     dprint("Start sending HID to core...");
     while (1) {
-        uint16_t joy1=0, joy2=0, hid1=0, hid2=0;    
+        uint16_t joy1=0, joy2=0, hid1=0, hid2=0;
         get_joypad_states(&joy1, &joy2, &hid1, &hid2);
         if (first || hid1 != hid1_old || hid2 != hid2_old) {    // send HID if changed
             fpga_tx_header(0x09, 5);
@@ -223,7 +269,7 @@ static void send_hid_to_core(void) {
 int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
     if (*active < 0 || *active >= len)
         *active = 0;
-    uint16_t joy1=0, joy2=0, hid1=0, hid2=0;    
+    uint16_t joy1=0, joy2=0, hid1=0, hid2=0;
     int last = *active;
 
     get_joypad_states(&joy1, &joy2, &hid1, &hid2);
@@ -265,7 +311,7 @@ int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
         overlay_cursor(0, start_line + last);
         overlay_printf(" ");
         delay(100);     // button debounce
-    }    
+    }
     return 0;
 }
 
@@ -275,19 +321,21 @@ int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
 #define UART1_RX_TASK_PRIORITY    3
 
 // Receive joypad updates and other UART responses from the FPGA
+static bool srm_save_err;            // a BSRAM save to the .srm file failed (reported by toast)
+
 static void uart1_rx_task(void *pvParameters)
 {
     uint8_t buffer[5];
     uint32_t pos = 0;
     uint8_t type = 0;
     uint16_t len = 0;
-    
+
     while (1) {
         if (bflb_uart_rxavailable(uart1_dev)) {
             uint8_t ch = bflb_uart_getchar(uart1_dev);
-            
+
             if (pos == 0) {          // expecting 0xAA
-                if (ch == 0xAA) 
+                if (ch == 0xAA)
                     pos++;
             } else if (pos == 1) {   // len msb
                 len = (uint16_t)ch << 8;
@@ -312,6 +360,28 @@ static void uart1_rx_task(void *pvParameters)
                     pos = 0;
                 else
                     pos++;
+            } else if (type == static_cast<int>(UART_Rx_Msg_Codes::FASTROM_SUPPORT_REPLY)) {
+                // Response to command 0x20 (get fastrom i/o status)
+                // Using it as a supported flag. Cores without support won't reply.
+                if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
+                    fastrom_support = ch;
+                    xSemaphoreGive(state_mutex);
+                }
+                pos = 0;
+
+            } else if (type == static_cast<int>(UART_Rx_Msg_Codes::FASTROM_DEBUG_REPLY)) {
+                // Response to command 0x22: fast ROM debug snapshot
+                if (pos - 4 < FASTROM_DEBUG_BYTES)
+                    fastrom_debug_raw[pos - 4] = ch;
+                if (pos - 4 == FASTROM_DEBUG_BYTES - 1) {
+                    if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
+                        fastrom_debug_valid = true;
+                        xSemaphoreGive(state_mutex);
+                    }
+                    pos = 0;
+                } else
+                    pos++;
+
             } else if (type == 3) {                 // periodic joypad state
                 buffer[pos-4] = ch;
                 // Complete packet received
@@ -319,7 +389,7 @@ static void uart1_rx_task(void *pvParameters)
                     // Combine bytes into 16-bit values
                     uint16_t joy1 = (buffer[0] << 8) | buffer[1];
                     uint16_t joy2 = (buffer[2] << 8) | buffer[3];
-                    
+
                     // Update global state with mutex protection
                     if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
                         joy1_state = joy1;
@@ -372,15 +442,22 @@ static void uart1_rx_task(void *pvParameters)
                 if(pos == 4) {
                     if(1 == ch) {
                         // open the SRM file
+                        srm_save_err = false;
                         if(srm_ok) {
                             if(f_open(&f_srm, srm_fname.c_str(), FA_WRITE|FA_OPEN_EXISTING) != FR_OK) {
                                 overlay_status("failed to open SRM");
+                                srm_save_err = true;
                             }
                         }
                     } else if(0 == ch) {
                         // close the SRM file
                         if(srm_ok) {
-                            f_close(&f_srm);
+                            if (f_close(&f_srm) != FR_OK)
+                                srm_save_err = true;
+                            if (srm_save_err)
+                                overlay_toast("Save FAILED");
+                            else
+                                overlay_toast("Game saved");
                         }
                     }
                     pos = 0;   // reset for next packet
@@ -395,12 +472,18 @@ static void uart1_rx_task(void *pvParameters)
                     uint16_t sram_block_num = (buffer[0] << 8) + buffer[1];
                     if (srm_ok) {
                         unsigned int bytes_written;
-                        if(f_lseek(&f_srm, sram_block_num * 512) != FR_OK)
+                        if(f_lseek(&f_srm, sram_block_num * 512) != FR_OK) {
                             DEBUG("SEEKFAIL");
-                        if(f_write(&f_srm, fbuf, 512, &bytes_written) != FR_OK)
+                            srm_save_err = true;
+                        }
+                        if(f_write(&f_srm, fbuf, 512, &bytes_written) != FR_OK) {
                             overlay_status("failed to write data to srm");
-                        if(bytes_written != 512)
+                            srm_save_err = true;
+                        }
+                        if(bytes_written != 512) {
                             DEBUG("WRFAIL");
+                            srm_save_err = true;
+                        }
                     }
                     pos = 0;   // reset for next packet
                 } else
@@ -470,7 +553,9 @@ static void main_task(void *pvParameters)
                 if (active_core >= 0) redraw = true;    // redraw immediately if core is detected
             }
             // if (core < 0) continue;         // do not draw or process input if core is not ready
-            if (now - last_redraw_time > 5000) 
+            // periodic redraw (also runs hidden during gameplay); it clears the text buffer,
+            // so hold it off while a toast is on screen
+            if (now - last_redraw_time > 5000 && !overlay_toast_active())
                 redraw = true;
             if (redraw) {
                 active_core = get_core_id();            // allow jtag to change core underneath us
@@ -618,7 +703,7 @@ int main(void)
 
     overlay_status("Initializing SDH...");
     fatfs_sdh_driver_register();        // calls SDH_Init()
-    // f_mount(&fs_sd, "sd:", 0);          // registers SDMMC drive 
+    // f_mount(&fs_sd, "sd:", 0);          // registers SDMMC drive
 
     // Initializing USB host...
     overlay_status("Initializing USB host...");
@@ -630,7 +715,7 @@ int main(void)
     // Create the tasks
     xTaskCreate(main_task, "main_task", MAIN_TASK_STACK_SIZE, NULL, MAIN_TASK_PRIORITY, &main_task_handle);
     xTaskCreate(uart1_rx_task, "uart1_rx_task", UART1_RX_TASK_STACK_SIZE, NULL, UART1_RX_TASK_PRIORITY, &uart1_rx_task_handle);
-    
+
     vTaskStartScheduler();
 
     while (1) {
