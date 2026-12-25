@@ -7,12 +7,9 @@
 #include "cores.h"
 #include "overlay.h"
 #include "fast_rom_loader.h"
+#include "srm.h"
 
-bool srm_ok;
-std::string srm_fname;
-USB_NOCACHE_RAM_SECTION FIL f_srm;
-
-int loadsnesbsram(const char* fname, unsigned int expected_filesize);
+static int loadsnesbsram(const char *fname, uint32_t size);
 
 // Fast ROM verification: after every packet, ask the FPGA (command 0x22) what it received
 // and compare it with what was sent. Costs ~1-2 ms per packet. Set to 0 to disable.
@@ -279,7 +276,20 @@ int parse_snes_header(FIL *fp, int pos, int file_size, int typ, unsigned char *h
     return 1;
 }
 
-// TODO: implement bsram backup
+// Cartridge type byte ($FFD6), low digit: 2 RAM+battery, 5 chip+RAM+battery, 6 chip+battery,
+// 9 and A: like 5 with an RTC / a faster SuperFX
+static bool snes_has_battery(int rom_type_header) {
+    switch (rom_type_header & 0xf) {
+        case 0x2: case 0x5: case 0x6: case 0x9: case 0xa: return true;
+        default: return false;
+    }
+}
+
+static bool snes_is_gsu(int map_ctrl, int rom_type_header) {
+    return map_ctrl == 0x20 && (rom_type_header == 0x13 || rom_type_header == 0x14
+                             || rom_type_header == 0x15 || rom_type_header == 0x1a);
+}
+
 // return 0 if successful
 int loadsnes(const char *fname) {
     int r = 1;
@@ -325,7 +335,22 @@ int loadsnes(const char *fname) {
         }
     }
 
+    // SuperFX games give their RAM size at $FFBD, not in the usual place. Put it there, the core
+    // only sees the 64 bytes of header.
+    if (snes_is_gsu(map_ctrl, rom_type_header)) {
+        unsigned char ram_exp;
+        if ((r = f_lseek(&fcore, header_pos - 3)) != FR_OK
+            || (r = f_read(&fcore, &ram_exp, 1, &br)) != FR_OK || br != 1) {
+            overlay_status("Cannot read SuperFX RAM size");
+            if (r == FR_OK) r = 1;
+            goto loadsnes_close_file;
+        }
+        ram_size = ram_exp == 0xff ? 5 : ram_exp > 6 ? 6 : ram_exp;     // FF: Star Fox, 32 KB
+        fbuf[24] = ram_size;
+    }
+
     // load actual ROM
+    srm_wait_idle();
     set_loading_state(1);		// enable game loading, this resets SNES
     core_running = false;
 
@@ -402,11 +427,13 @@ int loadsnes(const char *fname) {
 #endif
     overlay_status("Success");
 
-    // load SRM from memory
-    if(ram_size != 0) {
+    // From here on the save RAM belongs to the new game
+    srm_wait_idle();
+    srm_clear_target();
+    if (ram_size != 0 && snes_has_battery(rom_type_header)) {
         std::string rom_name{fname};
         std::string save_dir = rom_name.substr(0, rom_name.find_last_of('/'));
-        save_dir.append("/saves/");
+        save_dir.append("/saves");
         int rdir = f_mkdir(save_dir.c_str());
         if(rdir != FR_OK && rdir != FR_EXIST) {
             // saves directory could not be created
@@ -416,12 +443,12 @@ int loadsnes(const char *fname) {
         std::string rom_title{rom_name, rom_name.find_last_of('/')+1};
         rom_title.erase(rom_title.find_last_of('.'));
 
-        srm_fname.clear();
-        srm_fname.append(save_dir);
-        srm_fname.append(rom_title);
-        srm_fname.append(".srm");
-        
-        loadsnesbsram(srm_fname.c_str(), ((1 << ram_size)*1024));
+        std::string srm_fname = save_dir + "/" + rom_title + ".srm";
+        uint32_t srm_size = 1024u << ram_size;
+        if (loadsnesbsram(srm_fname.c_str(), srm_size) == 0)
+            srm_set_target(srm_fname.c_str(), srm_size);
+        else
+            overlay_message("Cannot use the .srm file\nThis game will not be saved", 1);
     }
 
     core_running = true;
@@ -429,98 +456,66 @@ int loadsnes(const char *fname) {
     overlay(0);		// turn off OSD
 
 loadsnes_snes_end:
+    if (r) srm_clear_target();      // the old game is gone and the new one is incomplete
     set_loading_state(0);	// turn off game loading, this starts SNES
 loadsnes_close_file:
     f_close(&fcore);
     return r;
 }
 
-const int BSRAM_CHUNK_SIZE = 512;
-
-int loadsnesbsram(const char* fname, unsigned int expected_filesize) {
-    int r = 1;
-    srm_ok = false;
-
-    DEBUG("loadsnes bsram begin");
-
-    // check extension is .srm (bsram save file)
-    char *p = strcasestr(fname, ".srm");
-    if(p == NULL) {
-        overlay_message("Only .srm files supported", 1);
+// Copy the .srm file to the core's save RAM. The file is created or extended with zeros to `size`,
+// and the zeros are sent too, so that the file and the RAM always start out the same.
+// return 0 if successful
+static int loadsnesbsram(const char *fname, uint32_t size) {
+    static USB_NOCACHE_RAM_SECTION FIL f;
+    int r = f_open(&f, fname, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
+    if (r != FR_OK) {
+        overlay_status("Cannot open SRM file");
         return r;
     }
-    FILINFO fno;
-    r = f_stat(fname, &fno);
-    if(FR_NO_FILE == r) {
-        overlay_status("Creating new %dK srm file", expected_filesize >> 10);
-        r = f_open(&f_srm, fname, FA_WRITE|FA_CREATE_ALWAYS);
-        if(FR_OK != r) {
-            overlay_status("Failed creating .srm file");
-            return r;
-        }
-        unsigned int bytes_written = 0;
-        memset(fbuf, 0, BSRAM_CHUNK_SIZE);
-        for(unsigned int i = 0; i < expected_filesize; i += BSRAM_CHUNK_SIZE) {
-            r = f_write(&f_srm, fbuf, BSRAM_CHUNK_SIZE, &bytes_written);
-            if((FR_OK != r) || (BSRAM_CHUNK_SIZE != bytes_written)) {
-                overlay_status(".srm file write failure");
-                return r;
-            }
-        }
-        r = f_close(&f_srm);
-        srm_ok = true;
-        DEBUG("srm file okay");
-        if(FR_OK != r) {
-            overlay_status (".srm file close failure");
-            return r;
-        }
-    } 
-    else if(FR_OK == r) {
-        auto filelen = fno.fsize;
-        if(filelen != expected_filesize) {
-            // Just a warning, don't stop loading the file
-            //              01234567890123456789012345678901
-            overlay_status("SRM Length %dK != expect %dK", filelen>>10, expected_filesize>>10);
-        }
-        r = f_open(&f_srm, fname, FA_READ);
-        if(FR_OK != r) {
-            overlay_status("Cannot open SRM file");
-            return r;
-        }
-        srm_ok = true;
-        DEBUG("srm file okay");
+    uint32_t filelen = f_size(&f);
+    if (filelen == 0)
+        overlay_status("Creating new %dK srm file", (int)(size >> 10));
+    else if (filelen != size)           // just a warning
+        overlay_status("SRM Length %dK != expect %dK", (int)(filelen >> 10), (int)(size >> 10));
 
-        unsigned int bytes_read = 0;
-        unsigned int total = 0;
-        do {
-            if((r = f_read(&f_srm, fbuf, BSRAM_CHUNK_SIZE, &bytes_read)) != FR_OK){
+    for (uint32_t pos = 0; pos < size; pos += SRM_BLOCK_SIZE) {
+        UINT n = 0;
+        if (pos < filelen && (r = f_read(&f, fbuf, SRM_BLOCK_SIZE, &n)) != FR_OK)
+            break;
+        if (n < SRM_BLOCK_SIZE) {
+            if (pos + n < filelen && pos + n < size) {      // short read before the end of the file
+                r = FR_DISK_ERR;
                 break;
             }
-            if(bytes_read == 0) {
+            memset(fbuf + n, 0, SRM_BLOCK_SIZE - n);
+            UINT written = 0;
+            if ((r = f_lseek(&f, pos)) != FR_OK
+                || (r = f_write(&f, fbuf, SRM_BLOCK_SIZE, &written)) != FR_OK)
+                break;
+            if (written != SRM_BLOCK_SIZE) {                // card full
+                r = FR_DENIED;
                 break;
             }
+        }
 
-            // Send bsram address and data for this chunk
-            // block num = total / 512
-            unsigned int block_num = total >> 9;
-            taskENTER_CRITICAL();
-            fpga_tx_header(0x0E, BSRAM_CHUNK_SIZE+3); // 0x0e blocknum[15:0] <data> send a sector (512 bytes) of data to BSRAM memory
-                                                      // first 2 bytes = block number, followed by 512 bytes of data
-            fpga_tx_byte(block_num >> 8);
-            fpga_tx_byte(block_num & 0xFF);
-            for (int i = 0; i < BSRAM_CHUNK_SIZE; i ++) {
-                fpga_tx_byte(fbuf[i]);
-            }
-            taskEXIT_CRITICAL();
-            total += bytes_read;
-            if((total & 0x1FFF) == 0) { // display every 8KB of progress
-                overlay_status("RAM: %d/%dK", total>>10, (int)(filelen >> 10));
-            }
-        } while(bytes_read == BSRAM_CHUNK_SIZE);
+        // 0x0e blocknum[15:0] <data>: write a block (512 bytes) to the save RAM
+        uint32_t block = pos / SRM_BLOCK_SIZE;
+        taskENTER_CRITICAL();
+        fpga_tx_header(0x0E, SRM_BLOCK_SIZE + 3);
+        fpga_tx_byte(block >> 8);
+        fpga_tx_byte(block & 0xFF);
+        for (int i = 0; i < SRM_BLOCK_SIZE; i++)
+            fpga_tx_byte(fbuf[i]);
+        taskEXIT_CRITICAL();
+        if (((pos + SRM_BLOCK_SIZE) & 0x1FFF) == 0)         // display every 8KB of progress
+            overlay_status("RAM: %d/%dK", (int)((pos + SRM_BLOCK_SIZE) >> 10), (int)(size >> 10));
+    }
 
-        f_close(&f_srm);
-    }    
-
+    int rc = f_close(&f);
+    if (r == FR_OK) r = rc;
+    if (r != FR_OK)
+        overlay_status("SRM file error %d", r);
     return r;
 }
 

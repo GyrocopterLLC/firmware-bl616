@@ -31,6 +31,7 @@ extern "C" {
 #include "usb_gamepad.h"
 #include "utils.h"
 #include "cores.h"
+#include "srm.h"
 #include "overlay.h"
 #include "init.h"
 #include "menu_manager.h"
@@ -317,22 +318,30 @@ int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
 
 #define MAIN_TASK_STACK_SIZE  2048
 #define MAIN_TASK_PRIORITY    3
-#define UART1_RX_TASK_STACK_SIZE  512
+#define UART1_RX_TASK_STACK_SIZE  1024      // words. FatFs keeps long file names on the stack
 #define UART1_RX_TASK_PRIORITY    3
 
-// Receive joypad updates and other UART responses from the FPGA
-static bool srm_save_err;            // a BSRAM save to the .srm file failed (reported by toast)
+// Data sectors for uart1_rx_task. Not fbuf: main_task may be loading a ROM through that.
+static USB_NOCACHE_RAM_SECTION BYTE __attribute__((aligned(64))) rx_buf[512];
 
+// The FPGA sends a frame without pauses. If the line goes quiet in the middle of one, bytes were
+// lost: drop the frame instead of filling it up with the next one. This must stay below the 10 ms
+// the FPGA leaves between save blocks.
+#define RX_FRAME_TIMEOUT_MS 5
+
+// Receive joypad updates and other UART responses from the FPGA
 static void uart1_rx_task(void *pvParameters)
 {
     uint8_t buffer[5];
     uint32_t pos = 0;
     uint8_t type = 0;
     uint16_t len = 0;
+    uint64_t last_rx_ms = 0;
 
     while (1) {
         if (bflb_uart_rxavailable(uart1_dev)) {
             uint8_t ch = bflb_uart_getchar(uart1_dev);
+            last_rx_ms = bflb_mtimer_get_time_ms();
 
             if (pos == 0) {          // expecting 0xAA
                 if (ch == 0xAA)
@@ -346,6 +355,10 @@ static void uart1_rx_task(void *pvParameters)
             } else if (pos == 3) {   // command type
                 type = ch;
                 pos++;
+                if ((type == 6 && len != 2) || (type == 7 && len != 515)) {
+                    srm_rx_error();     // out of sync
+                    pos = 0;
+                }
 
             ////// pos >= 4 //////
             } else if (type == 1) {     // response to command 1 (get core ID)
@@ -403,16 +416,18 @@ static void uart1_rx_task(void *pvParameters)
                 if (pos < 6)
                     buffer[pos-4] = ch;
                 else
-                    fbuf[pos-6] = ch;
+                    rx_buf[pos-6] = ch;
                 if (pos == 6+511) {
                     uint16_t drive = buffer[0] >> 7;
                     uint16_t sector = (buffer[0] & 0x7f) << 8 | buffer[1];
                     if (floppy[drive]) {
                         UINT br;
+                        srm_fs_lock();
                         f_lseek(&f_floppy[drive], sector * 512);
-                        if (f_write(&f_floppy[drive], fbuf, 512, &br) != FR_OK) {
+                        if (f_write(&f_floppy[drive], rx_buf, 512, &br) != FR_OK) {
                             overlay_status("Failed to write floppy");
                         }
+                        srm_fs_unlock();
                     }
                     pos = 0;   // reset for next packet
                 } else
@@ -424,73 +439,48 @@ static void uart1_rx_task(void *pvParameters)
                     uint16_t sector = (buffer[0] & 0x7f) << 8 | buffer[1];
                     if (floppy[drive]) {
                         UINT br;
+                        srm_fs_lock();
                         f_lseek(&f_floppy[drive], sector * 512);
-                        if (f_read(&f_floppy[drive], fbuf, 512, &br) == FR_OK) {
+                        if (f_read(&f_floppy[drive], rx_buf, 512, &br) == FR_OK) {
                             fpga_tx_header(0x0a, br+1);
                             for (UINT i = 0; i < br; i++) {
-                                fpga_tx_byte(fbuf[i]);
+                                fpga_tx_byte(rx_buf[i]);
                             }
                         } else {
                             overlay_status("Failed to read floppy");
                         }
+                        srm_fs_unlock();
                     }
                     pos = 0;   // reset for next packet
                 } else
                     pos++;
             } else if (type == 6) {              // bsram file state
-                // buffer[pos-4] = ch;
-                if(pos == 4) {
-                    if(1 == ch) {
-                        // open the SRM file
-                        srm_save_err = false;
-                        if(srm_ok) {
-                            if(f_open(&f_srm, srm_fname.c_str(), FA_WRITE|FA_OPEN_EXISTING) != FR_OK) {
-                                overlay_status("failed to open SRM");
-                                srm_save_err = true;
-                            }
-                        }
-                    } else if(0 == ch) {
-                        // close the SRM file
-                        if(srm_ok) {
-                            if (f_close(&f_srm) != FR_OK)
-                                srm_save_err = true;
-                            if (srm_save_err)
-                                overlay_toast("Save FAILED");
-                            else
-                                overlay_toast("Game saved");
-                        }
-                    }
-                    pos = 0;   // reset for next packet
-                } else
-                    pos++;
+                if (ch == 1)
+                    srm_rx_open();
+                else if (ch == 0)
+                    srm_rx_close();
+                pos = 0;   // reset for next packet
             } else if (type == 7) {              // bsram file data
                 if (pos < 6)
                     buffer[pos-4] = ch;
                 else
-                    fbuf[pos-6] = ch;
+                    rx_buf[pos-6] = ch;
                 if (pos == 6+511) {
-                    uint16_t sram_block_num = (buffer[0] << 8) + buffer[1];
-                    if (srm_ok) {
-                        unsigned int bytes_written;
-                        if(f_lseek(&f_srm, sram_block_num * 512) != FR_OK) {
-                            DEBUG("SEEKFAIL");
-                            srm_save_err = true;
-                        }
-                        if(f_write(&f_srm, fbuf, 512, &bytes_written) != FR_OK) {
-                            overlay_status("failed to write data to srm");
-                            srm_save_err = true;
-                        }
-                        if(bytes_written != 512) {
-                            DEBUG("WRFAIL");
-                            srm_save_err = true;
-                        }
-                    }
+                    srm_rx_block((buffer[0] << 8) | buffer[1], rx_buf);
                     pos = 0;   // reset for next packet
                 } else
                     pos++;
             } else {
                 pos = 0; // Reset if we get out of sync
             }
+        } else {
+            // look at the FIFO again last: this task may have been switched out since the first look
+            if (pos != 0 && bflb_mtimer_get_time_ms() - last_rx_ms > RX_FRAME_TIMEOUT_MS
+                && !bflb_uart_rxavailable(uart1_dev)) {
+                pos = 0;
+                srm_rx_error();
+            }
+            srm_rx_poll();
         }
 
         // vTaskDelay(pdMS_TO_TICKS(1));
@@ -700,6 +690,7 @@ int main(void)
 
     // Create mutex for joypad states
     state_mutex = xSemaphoreCreateMutex();
+    srm_init();
 
     overlay_status("Initializing SDH...");
     fatfs_sdh_driver_register();        // calls SDH_Init()

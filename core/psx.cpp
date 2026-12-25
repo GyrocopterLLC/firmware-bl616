@@ -28,6 +28,7 @@ extern "C" {
 }
 
 #include "utils.h"
+#include "srm.h"
 #include "cores.h"
 #include "overlay.h"
 #include "programmer.h"
@@ -250,7 +251,10 @@ bool psx_boot(void)
     // else to the PSX loader.
     // TangCore's own frames stop before programming: its messages after the JTAG load would reach
     // the new core's loader.
+    srm_wait_idle();
+    srm_fs_lock();                  // don't suspend it while it holds a file system lock
     vTaskSuspend(uart1_rx_task_handle);
+    srm_fs_unlock();
     fpga_tx_enable(false);
     if (!fpga_program(core_file.c_str())) {
         f_close(&ffw);

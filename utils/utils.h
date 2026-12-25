@@ -48,6 +48,9 @@ enum class UART_Tx_Msg_Codes
     QUERY_FASTROM_DEBUG   = 0x22,
     FASTROM_REWIND        = 0x23,
 
+    // Send the whole save RAM again (core/srm.cpp)
+    RESAVE_BSRAM          = 0x25,
+
 };
 enum class UART_Rx_Msg_Codes
 {
