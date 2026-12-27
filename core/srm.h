@@ -18,7 +18,8 @@ void srm_init();                        // call before the tasks start
 ///// main_task side /////
 
 // Name of the save file for the running game. Saves are ignored while there is none.
-void srm_set_target(const char *fname, uint32_t size);
+// announce: show "Game saved" after each save. Failures are always shown.
+void srm_set_target(const char *fname, uint32_t size, bool announce = true);
 void srm_clear_target();
 
 // Wait for a save in progress to end. Returns false if it didn't (it has a timeout of its own).

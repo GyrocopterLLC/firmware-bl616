@@ -24,6 +24,7 @@ static USB_NOCACHE_RAM_SECTION FIL f_srm;
 
 static std::string target_fname;
 static uint32_t target_blocks;          // 0: no save file, ignore saves
+static bool target_announce;            // show "Game saved"
 static bool file_open;                  // f_srm is open
 static bool save_err;                   // something went wrong during this save
 static bool save_ignored;               // this save is not for the current target
@@ -70,11 +71,12 @@ void srm_clear_target() {
     srm_fs_unlock();
 }
 
-void srm_set_target(const char *fname, uint32_t size) {
+void srm_set_target(const char *fname, uint32_t size, bool announce) {
     srm_clear_target();
     srm_fs_lock();
     target_fname = fname;
     target_blocks = size / SRM_BLOCK_SIZE;
+    target_announce = announce;
     srm_fs_unlock();
 }
 
@@ -168,6 +170,7 @@ static void finish(bool complete) {
         file_open = false;
     }
     bool failed = save_err;
+    bool announce = target_announce;
     bool resend = false;
     if (report && failed) {
         for (uint32_t i = 0; i < target_blocks && i < SRM_MAX_BLOCKS; i++)
@@ -190,7 +193,7 @@ static void finish(bool complete) {
     if (report) {
         if (failed)
             overlay_toast("Save FAILED");
-        else
+        else if (announce)
             overlay_toast("Game saved");
     }
 }

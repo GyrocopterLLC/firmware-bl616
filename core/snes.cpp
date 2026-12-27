@@ -264,6 +264,7 @@ int parse_snes_header(FIL *fp, int pos, int file_size, int typ, unsigned char *h
         reset >= 0x8000 &&				// reset vector position correct
        ((typ == 0 && (mc & 3) == 0) || 	// normal LoROM
         (typ == 0 && mc == 0x53)    ||	// contra 3 has 0x53 and LoROM
+        (typ == 0 && mc == 0x23)    ||	// SA-1 (Super Mario RPG, Kirby Super Star)
         (typ == 1 && (mc & 3) == 1) ||	// HiROM
         (typ == 2 && (mc & 3) == 2))) {	// ExHiROM
         *map_ctrl = mc;
@@ -328,7 +329,7 @@ int loadsnes(const char *fname) {
         if (parse_snes_header(&fcore, header_pos, size-off, 1, fbuf, &map_ctrl, &rom_type_header, &rom_size, &ram_size, &company)) {
             header_pos = 0x40ffc0 + off;
             if (parse_snes_header(&fcore, header_pos, size-off, 2, fbuf, &map_ctrl, &rom_type_header, &rom_size, &ram_size, &company)) {
-                overlay_status("Not a SNES ROM file");
+                overlay_status("%-30s", "Not a SNES ROM file");  // cover the longer status before it
                 delay(200);
                 goto loadsnes_close_file;
             }
@@ -446,7 +447,8 @@ int loadsnes(const char *fname) {
         std::string srm_fname = save_dir + "/" + rom_title + ".srm";
         uint32_t srm_size = 1024u << ram_size;
         if (loadsnesbsram(srm_fname.c_str(), srm_size) == 0)
-            srm_set_target(srm_fname.c_str(), srm_size);
+            // SA-1 games use the save RAM as work RAM too, so it is saved all the time
+            srm_set_target(srm_fname.c_str(), srm_size, map_ctrl != 0x23);
         else
             overlay_message("Cannot use the .srm file\nThis game will not be saved", 1);
     }
