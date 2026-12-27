@@ -447,8 +447,9 @@ int loadsnes(const char *fname) {
         std::string srm_fname = save_dir + "/" + rom_title + ".srm";
         uint32_t srm_size = 1024u << ram_size;
         if (loadsnesbsram(srm_fname.c_str(), srm_size) == 0)
-            // SA-1 games use the save RAM as work RAM too, so it is saved all the time
-            srm_set_target(srm_fname.c_str(), srm_size, map_ctrl != 0x23);
+            // SA-1 and SuperFX games use the save RAM as work RAM too, so it is saved all the time
+            srm_set_target(srm_fname.c_str(), srm_size,
+                           map_ctrl != 0x23 && !snes_is_gsu(map_ctrl, rom_type_header));
         else
             overlay_message("Cannot use the .srm file\nThis game will not be saved", 1);
     }
