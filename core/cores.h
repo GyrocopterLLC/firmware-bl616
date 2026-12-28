@@ -30,6 +30,10 @@ extern int loadpc(const char *fname);
 
 extern bool find_core_for_board(std::string &fname, const char *core_name);
 
+// PlayStation (psxtang, 138K boards): program the core, load its AE350 firmware, hand the SD card
+// to the FPGA. True: psxtang is running and the BL616 must leave the UART and the SD card alone.
+extern bool psx_boot(void);
+
 struct PcxtMenu: Menu {
     const char *imgdir;
     PcxtMenu(const char *imgdir);
@@ -38,8 +42,17 @@ struct PcxtMenu: Menu {
     virtual bool on_choose(int idx) override;
 };
 
+struct SnesMenu: Menu {
+    const char *imgdir;
+    SnesMenu(const char *imgdir);
+    virtual void render() override;
+    virtual std::vector<int> get_options() override;
+    virtual bool on_choose(int idx) override;
+};
+
 Menu *create_default_menu(const char *imgdir);
 Menu *create_pcxt_menu(const char *imgdir);
+Menu *create_snes_menu(const char *imgdir);
 
 extern bool floppy[2];
 extern std::string floppy_fname[2];

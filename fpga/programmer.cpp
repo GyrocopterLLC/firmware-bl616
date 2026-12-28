@@ -14,6 +14,7 @@
 #include <FreeRTOS.h>
 #include "task.h"
 #include "utils.h"
+#include "srm.h"
 #include "overlay.h"
 
 #define JTAG_MAX_CHAIN 8
@@ -966,6 +967,12 @@ bool fpga_program(const char *fname) {
     }
     bool res = false;
 
+    // The running game goes away: let a save finish. The file is read with interrupts off below,
+    // so no other task may be inside the file system then.
+    srm_wait_idle();
+    srm_clear_target();
+    srm_fs_lock();
+
 	enable_jtag_pins();
 
     chain_len = detectChain(JTAG_MAX_CHAIN);
@@ -1068,6 +1075,7 @@ bool fpga_program(const char *fname) {
 
 load_core_close:
     f_close(&fcore);
+    srm_fs_unlock();
 
 	disable_jtag_pins();
 	

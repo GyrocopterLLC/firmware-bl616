@@ -18,6 +18,59 @@ extern "C" {
 #define DEBUG(...) dprint(__VA_ARGS__)
 // #define DEBUG(...) do {} while(0)
 
+// UART codes
+enum class UART_Tx_Msg_Codes
+{
+// Command payloads from BL616 to FPGA:
+    GET_CORE_ID         = 0x01,
+    GET_CORE_CONFIG     = 0x02,
+    SET_CORE_CONFIG     = 0x03,
+    OVERLAY_XY          = 0x04,
+    OVERLAY_STRING      = 0x05,
+    SET_LOADING_STATE   = 0x06,
+    LOAD_DATA           = 0x07,
+    OVERLAY_ON_OFF      = 0x08,
+    USB_JOY_DATA        = 0x09,
+    SEND_FLOPPY_SECTOR  = 0x0A,
+    WRITE_DISK_MGMT     = 0x0B,
+    SEND_SCANCODE       = 0x0C,
+    DEBUG_PRINTF        = 0x0D,
+
+    // Custom commands for Playstation core
+    AE350_RESET         = 0x11,
+    AE350_FIRMWARE_WRITE = 0x12,
+    ENABLE_TEMP_SENSOR  = 0x13,
+    AE350_FIRMWARE_READ = 0x14,
+
+    // Fast rom loading commands
+    FASTROM_LOAD_DATA     = 0x20,
+    QUERY_FASTROM_SUPPORT = 0x21,
+    QUERY_FASTROM_DEBUG   = 0x22,
+    FASTROM_REWIND        = 0x23,
+
+    // Send the whole save RAM again (core/srm.cpp)
+    RESAVE_BSRAM          = 0x25,
+
+};
+enum class UART_Rx_Msg_Codes
+{
+// Response payloads from FPGA to BL616:
+    CORE_ID_RESPONSE    = 0x01,
+    CORE_CONFIG_STRING  = 0x02,
+    JOY_STATE           = 0x03,
+    WRITE_SECTOR        = 0x04,
+    READ_SECTOR         = 0x05,
+
+    // Custom commands for Playstation core
+    TEMP_SENSOR_DATA    = 0x93,
+    AE350_FIRMWARE_READ_REPLY = 0x94,
+
+    // Fast rom loading commands
+    FASTROM_SUPPORT_REPLY = 0x21,
+    FASTROM_DEBUG_REPLY   = 0x22
+};
+
+
 extern struct bflb_device_s *gpio_dev;
 
 #if defined(TANG_NANO20K)
@@ -118,7 +171,9 @@ extern struct bflb_device_s *uart1_dev;
 
 // len: length of payload including the command (>=1)
 extern void fpga_tx_header(int cmd, int len);
+extern void fpga_tx_enable(bool on);
 extern void fpga_tx_byte(uint8_t b);
+extern void fpga_tx_byte_blocking(uint8_t b);
 
 extern uint32_t get_file_size(const char *fname);
 
@@ -132,6 +187,7 @@ extern volatile uint16_t joy2_state;
 extern volatile uint16_t hid1_state;
 extern volatile uint16_t hid2_state;
 extern volatile int16_t core_id;
+extern volatile int16_t fastrom_support;
 extern volatile uint8_t key_buf[4];     // ascii keys when overlay is on, non-zero if key is pressed
                                         // read should take all bytes and clear buffer
 
@@ -139,5 +195,35 @@ extern void get_joypad_states(uint16_t *joy1, uint16_t *joy2, uint16_t *hid1, ui
 extern int16_t get_core_id(void);
 extern uint32_t get_core_config(void);
 extern void set_core_config(uint32_t config);
+extern int16_t get_fast_rom_support(void);
+
+// Fast ROM debug snapshot (command 0x22, layout in iosys_bl616.v "Fast ROM debug").
+// "pkt_*" restart at every 0x20 frame, "load_*" when the loading state goes 0 -> 1.
+#define FASTROM_DEBUG_BYTES     25
+#define FDBG_FLAG_JTAGSEL       0x01    // JTAG pins are in I/O mode
+#define FDBG_FLAG_ALIGNED       0x02    // start byte 0xB8 found in this packet
+#define FDBG_FLAG_OVERFLOW      0x04    // FIFO overflowed in this packet (bytes lost)
+#define FDBG_FLAG_RECV          0x08    // iosys still waiting for packet bytes
+#define FDBG_FLAG_LOADING       0x10    // rom_loading != 0
+struct fastrom_debug_t {
+    uint8_t  flags;
+    uint16_t pkt_samples;       // 2-bit samples (TCK edges); expect 16 + 4*len + 64
+    uint16_t pkt_writes;        // bytes into the FIFO; expect len + 16 (trailer)
+    uint16_t pkt_pops;          // bytes to rom_do; expect len
+    uint16_t pkt_len;           // length from the 0x20 frame
+    uint32_t pkt_crc;           // CRC-32 of the popped bytes
+    uint32_t load_bytes;        // all rom_do bytes since loading started (incl. 0x07 header)
+    uint32_t load_crc;          // CRC-32 of those
+    uint16_t load_packets;      // 0x20 frames with a length since loading started
+    uint16_t load_rewinds;      // 0x23 rewinds since loading started
+};
+extern volatile uint8_t fastrom_debug_raw[FASTROM_DEBUG_BYTES];
+extern volatile bool fastrom_debug_valid;
+// Query the FPGA; returns 0 on success, -1 on timeout (200ms)
+extern int get_fastrom_debug(fastrom_debug_t *out);
+// Move the FPGA's ROM load address back by n bytes (n even), to resend a fast ROM packet
+extern void fastrom_rewind(uint16_t n);
+// zlib-compatible CRC-32: start with crc = 0, feed chunks, result is the CRC
+extern uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 
 extern const char *cstr_find_ignore_case(const char *str, const char *substr);

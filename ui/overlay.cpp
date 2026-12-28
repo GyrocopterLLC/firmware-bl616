@@ -1,10 +1,12 @@
 #include <string>
 #include <stdarg.h>
+#include <string.h>
 #include <algorithm>
 
 extern "C" {
 #include <FreeRTOS.h>
 #include <task.h>
+#include "bflb_mtimer.h"
 }
 #include "utils.h"
 #include "overlay.h"
@@ -161,3 +163,59 @@ void overlay(int state) {
     taskEXIT_CRITICAL();
 }
 
+
+/////////////////////////////////////////////////////////////////////////////////
+// Toast messages (core command 0x24)
+
+static uint64_t toast_end_ms;
+
+// Text goes in columns 1-31, centered (column 0 is drawn in the cursor color).
+static void toast_send(int row, int duration, int bg, const char *msg) {
+    if (row < 0 || row > 27 || _overlay_on) return;     // the menu owns the text buffer
+    if (duration < 0) duration = 0;
+    if (duration > 255) duration = 255;
+
+    char line[32];
+    memset(line, ' ', sizeof(line));
+    int len = std::min((int)strlen(msg), 31);
+    memcpy(line + 1 + (31 - len) / 2, msg, len);
+
+    // one critical section, so another task can't move the cursor between these frames
+    taskENTER_CRITICAL();
+    fpga_tx_header(0x04, 3);                    // cursor to (0, row)
+    fpga_tx_byte(0);
+    fpga_tx_byte(row);
+    fpga_tx_header(0x05, sizeof(line) + 1);     // the whole row, so old text is overwritten
+    for (unsigned i = 0; i < sizeof(line); i++)
+        fpga_tx_byte(line[i]);
+    fpga_tx_header(0x24, 5);                    // toast: first row, last row, duration, bg
+    fpga_tx_byte(row);
+    fpga_tx_byte(row);
+    fpga_tx_byte(duration);
+    fpga_tx_byte(bg);
+    taskEXIT_CRITICAL();
+
+    toast_end_ms = bflb_mtimer_get_time_ms() + duration * 1000 / 16;
+}
+
+void overlay_toast_ex(int row, int duration, int bg, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    char buf[64];
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    toast_send(row, duration, bg, buf);
+}
+
+void overlay_toast(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    char buf[64];
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    toast_send(1, 32, TOAST_BG_BLACK, buf);
+}
+
+bool overlay_toast_active() {
+    return bflb_mtimer_get_time_ms() < toast_end_ms;
+}

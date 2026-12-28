@@ -4,10 +4,11 @@
  * (c) 2025, nand2mario <nand2mario@outlook.com>
  *
  * This source code is licensed under the Apache 2.0 license found in the
- * LICENSE file in the root directory of this source tree. 
+ * LICENSE file in the root directory of this source tree.
  *
  */
 
+#include "ui/overlay.h"
 #include <stdarg.h>
 #include <string.h>
 #include <vector>
@@ -30,9 +31,11 @@ extern "C" {
 #include "usb_gamepad.h"
 #include "utils.h"
 #include "cores.h"
+#include "srm.h"
 #include "overlay.h"
 #include "init.h"
 #include "menu_manager.h"
+#include "fast_rom_loader.h"
 
 // Uncomment this to enable UART console (use with caution. it may interfere with MCU-FPGA communication)
 #define UART_CONSOLE
@@ -100,7 +103,7 @@ FileChooser file_chooser;
 // one page of file names to display
 // char file_names[PAGESIZE][256];
 // int file_dir[PAGESIZE];         // this file is a directory
-// int file_sizes[PAGESIZE];       
+// int file_sizes[PAGESIZE];
 // int file_len;		            // number of files on this page
 
 /////////////////////////////////////////////////////////////////////////////////
@@ -130,7 +133,7 @@ static int menu_loadrom(const char *dir) {
         fpga_program(fname.c_str());
         _overlay_on = 1;                // turn on overlay after core is loaded
         return 0;       // return to main menu
-    } 
+    }
 
     // find core info entry
     core_info *core = NULL;
@@ -168,7 +171,7 @@ static int menu_loadrom(const char *dir) {
                     if (active_core == core->id)
                         break;
                 }
-            } 
+            }
         }
 
         // Attemp to load ROM
@@ -187,6 +190,50 @@ static int menu_loadrom(const char *dir) {
 
 static void menu_options(void) {
     // to be implemented
+    // currently a test of the fast rom loading mode
+    
+    UINT bytes;
+    FRESULT fres = f_open(&fcore, "sd:snes/Chrono Trigger (USA).sfc", FA_READ);
+    if (fres != FR_OK) {
+        overlay_status("Could not open CT\n");
+        delay(1000);
+        return;
+    }
+    init_fastrom();
+
+    do{
+        fres = f_read(&fcore, fbuf, 1024, &bytes);
+        if(fres != FR_OK) {
+            overlay_status("Read failed: %d\n",fres);
+            f_close(&fcore);
+            delay(1000);
+            return;
+        }
+
+        // if (bytes != 1024) {
+        //     overlay_status("Wrong bytes read: %d\n",(int)bytes);
+        //     f_close(&fcore);
+        //     delay(1000);
+        //     return;
+        // }
+
+        int res = fast_rom_send_data_packet(fbuf, bytes);
+        if(res == -1) {
+            overlay_status("Fast send failed\n");
+            break;
+        }
+        else if(res == -2) {
+            overlay_status("Fast send timed out\n");
+            break;
+        }
+    } while (bytes == 1024);
+
+    if(fres >= 0) {
+        overlay_status("Finished fast send\n");
+    }
+
+    f_close(&fcore);
+    delay(1000);
 }
 
 // keep sending HID state to core until OSD is turned on
@@ -195,7 +242,7 @@ static void send_hid_to_core(void) {
     bool first = true;
     dprint("Start sending HID to core...");
     while (1) {
-        uint16_t joy1=0, joy2=0, hid1=0, hid2=0;    
+        uint16_t joy1=0, joy2=0, hid1=0, hid2=0;
         get_joypad_states(&joy1, &joy2, &hid1, &hid2);
         if (first || hid1 != hid1_old || hid2 != hid2_old) {    // send HID if changed
             fpga_tx_header(0x09, 5);
@@ -223,7 +270,7 @@ static void send_hid_to_core(void) {
 int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
     if (*active < 0 || *active >= len)
         *active = 0;
-    uint16_t joy1=0, joy2=0, hid1=0, hid2=0;    
+    uint16_t joy1=0, joy2=0, hid1=0, hid2=0;
     int last = *active;
 
     get_joypad_states(&joy1, &joy2, &hid1, &hid2);
@@ -265,29 +312,39 @@ int joy_choice(int start_line, int len, int *active, int overlay_key_code) {
         overlay_cursor(0, start_line + last);
         overlay_printf(" ");
         delay(100);     // button debounce
-    }    
+    }
     return 0;
 }
 
 #define MAIN_TASK_STACK_SIZE  2048
 #define MAIN_TASK_PRIORITY    3
-#define UART1_RX_TASK_STACK_SIZE  512
+#define UART1_RX_TASK_STACK_SIZE  1024      // words. FatFs keeps long file names on the stack
 #define UART1_RX_TASK_PRIORITY    3
+
+// Data sectors for uart1_rx_task. Not fbuf: main_task may be loading a ROM through that.
+static USB_NOCACHE_RAM_SECTION BYTE __attribute__((aligned(64))) rx_buf[512];
+
+// The FPGA sends a frame without pauses. If the line goes quiet in the middle of one, bytes were
+// lost: drop the frame instead of filling it up with the next one. This must stay below the 10 ms
+// the FPGA leaves between save blocks.
+#define RX_FRAME_TIMEOUT_MS 5
 
 // Receive joypad updates and other UART responses from the FPGA
 static void uart1_rx_task(void *pvParameters)
 {
     uint8_t buffer[5];
-    uint8_t pos = 0;
+    uint32_t pos = 0;
     uint8_t type = 0;
     uint16_t len = 0;
-    
+    uint64_t last_rx_ms = 0;
+
     while (1) {
         if (bflb_uart_rxavailable(uart1_dev)) {
             uint8_t ch = bflb_uart_getchar(uart1_dev);
-            
+            last_rx_ms = bflb_mtimer_get_time_ms();
+
             if (pos == 0) {          // expecting 0xAA
-                if (ch == 0xAA) 
+                if (ch == 0xAA)
                     pos++;
             } else if (pos == 1) {   // len msb
                 len = (uint16_t)ch << 8;
@@ -298,6 +355,10 @@ static void uart1_rx_task(void *pvParameters)
             } else if (pos == 3) {   // command type
                 type = ch;
                 pos++;
+                if ((type == 6 && len != 2) || (type == 7 && len != 515)) {
+                    srm_rx_error();     // out of sync
+                    pos = 0;
+                }
 
             ////// pos >= 4 //////
             } else if (type == 1) {     // response to command 1 (get core ID)
@@ -312,6 +373,28 @@ static void uart1_rx_task(void *pvParameters)
                     pos = 0;
                 else
                     pos++;
+            } else if (type == static_cast<int>(UART_Rx_Msg_Codes::FASTROM_SUPPORT_REPLY)) {
+                // Response to command 0x20 (get fastrom i/o status)
+                // Using it as a supported flag. Cores without support won't reply.
+                if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
+                    fastrom_support = ch;
+                    xSemaphoreGive(state_mutex);
+                }
+                pos = 0;
+
+            } else if (type == static_cast<int>(UART_Rx_Msg_Codes::FASTROM_DEBUG_REPLY)) {
+                // Response to command 0x22: fast ROM debug snapshot
+                if (pos - 4 < FASTROM_DEBUG_BYTES)
+                    fastrom_debug_raw[pos - 4] = ch;
+                if (pos - 4 == FASTROM_DEBUG_BYTES - 1) {
+                    if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
+                        fastrom_debug_valid = true;
+                        xSemaphoreGive(state_mutex);
+                    }
+                    pos = 0;
+                } else
+                    pos++;
+
             } else if (type == 3) {                 // periodic joypad state
                 buffer[pos-4] = ch;
                 // Complete packet received
@@ -319,7 +402,7 @@ static void uart1_rx_task(void *pvParameters)
                     // Combine bytes into 16-bit values
                     uint16_t joy1 = (buffer[0] << 8) | buffer[1];
                     uint16_t joy2 = (buffer[2] << 8) | buffer[3];
-                    
+
                     // Update global state with mutex protection
                     if (xSemaphoreTake(state_mutex, portMAX_DELAY) == pdTRUE) {
                         joy1_state = joy1;
@@ -333,16 +416,18 @@ static void uart1_rx_task(void *pvParameters)
                 if (pos < 6)
                     buffer[pos-4] = ch;
                 else
-                    fbuf[pos-6] = ch;
+                    rx_buf[pos-6] = ch;
                 if (pos == 6+511) {
                     uint16_t drive = buffer[0] >> 7;
                     uint16_t sector = (buffer[0] & 0x7f) << 8 | buffer[1];
                     if (floppy[drive]) {
                         UINT br;
+                        srm_fs_lock();
                         f_lseek(&f_floppy[drive], sector * 512);
-                        if (f_write(&f_floppy[drive], fbuf, 512, &br) != FR_OK) {
+                        if (f_write(&f_floppy[drive], rx_buf, 512, &br) != FR_OK) {
                             overlay_status("Failed to write floppy");
                         }
+                        srm_fs_unlock();
                     }
                     pos = 0;   // reset for next packet
                 } else
@@ -354,26 +439,52 @@ static void uart1_rx_task(void *pvParameters)
                     uint16_t sector = (buffer[0] & 0x7f) << 8 | buffer[1];
                     if (floppy[drive]) {
                         UINT br;
+                        srm_fs_lock();
                         f_lseek(&f_floppy[drive], sector * 512);
-                        if (f_read(&f_floppy[drive], fbuf, 512, &br) == FR_OK) {
+                        if (f_read(&f_floppy[drive], rx_buf, 512, &br) == FR_OK) {
                             fpga_tx_header(0x0a, br+1);
                             for (UINT i = 0; i < br; i++) {
-                                fpga_tx_byte(fbuf[i]);
+                                fpga_tx_byte(rx_buf[i]);
                             }
                         } else {
                             overlay_status("Failed to read floppy");
                         }
+                        srm_fs_unlock();
                     }
                     pos = 0;   // reset for next packet
                 } else
                     pos++;
-
+            } else if (type == 6) {              // bsram file state
+                if (ch == 1)
+                    srm_rx_open();
+                else if (ch == 0)
+                    srm_rx_close();
+                pos = 0;   // reset for next packet
+            } else if (type == 7) {              // bsram file data
+                if (pos < 6)
+                    buffer[pos-4] = ch;
+                else
+                    rx_buf[pos-6] = ch;
+                if (pos == 6+511) {
+                    srm_rx_block((buffer[0] << 8) | buffer[1], rx_buf);
+                    pos = 0;   // reset for next packet
+                } else
+                    pos++;
             } else {
                 pos = 0; // Reset if we get out of sync
             }
+        } else {
+            // look at the FIFO again last: this task may have been switched out since the first look
+            if (pos != 0 && bflb_mtimer_get_time_ms() - last_rx_ms > RX_FRAME_TIMEOUT_MS
+                && !bflb_uart_rxavailable(uart1_dev)) {
+                pos = 0;
+                srm_rx_error();
+            }
+            srm_rx_poll();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1));
+        // vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(0); // just yield
     }
 }
 
@@ -432,7 +543,9 @@ static void main_task(void *pvParameters)
                 if (active_core >= 0) redraw = true;    // redraw immediately if core is detected
             }
             // if (core < 0) continue;         // do not draw or process input if core is not ready
-            if (now - last_redraw_time > 5000) 
+            // periodic redraw (also runs hidden during gameplay); it clears the text buffer,
+            // so hold it off while a toast is on screen
+            if (now - last_redraw_time > 5000 && !overlay_toast_active())
                 redraw = true;
             if (redraw) {
                 active_core = get_core_id();            // allow jtag to change core underneath us
@@ -459,6 +572,8 @@ static void main_task(void *pvParameters)
                         overlay_printf("Cores");
                     } else if (main_menu_config[i] == -2) {
                         overlay_printf("Options");
+                    } else if (main_menu_config[i] == -3) {
+                        overlay_printf("PlayStation");
                     }
                 }
 
@@ -493,6 +608,8 @@ static void main_task(void *pvParameters)
                     Menu *menu;
                     if (active_core == 6) {
                         menu = create_pcxt_menu(std::string(drv).append(core->rom_dir).c_str());
+                    } else if (active_core == 2) {
+                        menu = create_snes_menu(std::string(drv).append(core->rom_dir).c_str());
                     } else {
                         menu = create_default_menu(std::string(drv).append(core->rom_dir).c_str());
                     }
@@ -527,7 +644,13 @@ static void main_task(void *pvParameters)
         } else if (main_menu_config[choice] == -2) {
             // Options
             menu_options();
-        } 
+        } else if (main_menu_config[choice] == -3) {
+            // PlayStation: psxtang runs its own menus. Once it is up, stay out of its way for good.
+            if (psx_boot()) {
+                for (;;)
+                    vTaskDelay(portMAX_DELAY);
+            }
+        }
 
         delay(300);
     }
@@ -567,10 +690,11 @@ int main(void)
 
     // Create mutex for joypad states
     state_mutex = xSemaphoreCreateMutex();
+    srm_init();
 
     overlay_status("Initializing SDH...");
     fatfs_sdh_driver_register();        // calls SDH_Init()
-    // f_mount(&fs_sd, "sd:", 0);          // registers SDMMC drive 
+    // f_mount(&fs_sd, "sd:", 0);          // registers SDMMC drive
 
     // Initializing USB host...
     overlay_status("Initializing USB host...");
@@ -582,7 +706,7 @@ int main(void)
     // Create the tasks
     xTaskCreate(main_task, "main_task", MAIN_TASK_STACK_SIZE, NULL, MAIN_TASK_PRIORITY, &main_task_handle);
     xTaskCreate(uart1_rx_task, "uart1_rx_task", UART1_RX_TASK_STACK_SIZE, NULL, UART1_RX_TASK_PRIORITY, &uart1_rx_task_handle);
-    
+
     vTaskStartScheduler();
 
     while (1) {
